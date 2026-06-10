@@ -1,0 +1,122 @@
+Traffic Demand Forecasting - Approach Write-up
+
+PROBLEM
+Predict normalized traffic demand (0-1) for road segments identified by geohash,
+given time-of-day, day of week, road characteristics, and environmental data.
+~77k training rows.
+
+THE BIG PICTURE
+My approach is a stacked ensemble: three Level-1 models (a small PyTorch MLP,
+CatBoost, LightGBM) whose out-of-fold predictions are blended by a Ridge
+meta-learner. After that I add a pseudo-labeling step on high-confidence test
+rows using CatBoost.
+
+The whole thing lives in one Kaggle CPU notebook.
+
+FEATURE ENGINEERING - the stuff that actually moved the needle
+
+1. Geohash -> coordinates
+   The raw geohash strings are spatially meaningful, but a tree model can't
+   exploit that unless you decode them. I used python-geohash to pull out
+   lat/lon for every row, then computed a rough Euclidean distance from the
+   city centroid (mean of all training coordinates). I also split the map into
+   four quadrants (NE/NW/SE/SW) relative to that centroid - turns out some
+   sectors just have structurally higher demand regardless of time.
+
+2. Cyclic time encoding
+   Hour extracted from "HH:MM" and encoded as sin/cos on a 24-hour period.
+   Why: raw hour integers make 23 and 0 look 23 units apart when they're
+   actually 1 hour apart. The cyclic encoding fixes that. I also added a
+   coarser "time quadrant" (morning/midday/evening/night) as a grouping signal
+   for the interaction features below.
+
+3. Rush-hour flag
+   Simple binary: is this row in {8, 9, 17, 18, 19}? Obvious feature but it
+   pairs well with the interaction features.
+
+4. OOF target encodings - by far the most impactful part
+   Instead of label-encoding geohash (useless) or doing a naive target mean
+   (leaks into validation), I computed fold-aware out-of-fold mean encodings
+   for several interaction groups:
+     - geohash x hour_of_day
+     - geohash x day
+     - geohash x is_rush_hour
+     - RoadType x hour_of_day
+   And three aggregates per geohash computed only on training data:
+   mean demand, median demand, std of demand.
+
+   The geo x hour encoding ended up being ~40% feature importance in CatBoost.
+   Everything else is noise by comparison, but stacking it all helps.
+
+5. Interaction features
+   A few multiplied pairs that capture non-linear combos the trees might miss
+   at lower depths: lanes x temperature, distance x rush_hour, distance x lanes.
+
+6. Imputation
+   Temperature: median-imputed within (geohash, weather) group.
+   RoadType nulls: filled with "Unknown" category (not dropped, CatBoost handles
+   it natively). Landmarks / LargeVehicles: binary-mapped (Yes->1, No->0).
+
+MODELS
+Level-1 (all 5-fold KFold, OOF predictions collected for stacking):
+
+  a) EmbeddingTabularNet (PyTorch)
+     Lightweight 2-layer MLP with learned embeddings for categoricals
+     (geohash, RoadType, Weather). Numerics normalized per fold with
+     StandardScaler. 10 epochs, batch size 2048, Adam. Nothing fancy -
+     it just adds diversity to the ensemble since it splits data differently
+     than boosted trees.
+
+  b) CatBoostRegressor
+     Tuned with Optuna, 50 trials, minimizing OOF RMSE. Key parameters:
+     learning_rate, depth, l2_leaf_reg, subsample, colsample_bylevel.
+     Categorical columns passed natively so CatBoost does its own ordered
+     target encoding internally (no double-encoding conflict with my OOF
+     features since I kept them separate).
+
+  c) LightGBM
+     num_leaves=127, 800 iterations, early stopping on the OOF validation
+     split. Faster than CatBoost and picks up different patterns because of
+     histogram-based binning vs CatBoost's oblivious trees.
+
+Level-2: Ridge meta-learner
+     Trained on the three OOF prediction vectors. Finds the optimal blend.
+     Simple and doesn't overfit with only 3 input features.
+
+Pseudo-labeling (final step)
+     Computed prediction disagreement across the three Level-1 test predictions
+     (std across models). Kept only the ~60% of test rows where all three
+     models agreed closely (disagreement below the 40th percentile). Added
+     those as pseudo-labeled training rows, trained a final CatBoost on
+     original train + pseudo rows, then blended 40/60 with the stacked
+     predictions. Small but consistent gain on the public LB.
+
+VALIDATION
+Stratified 5-fold CV on all 77k training rows. OOF R2 and MAE tracked per
+fold to catch instability. No single holdout split - full OOF stacking means
+every training row contributes to Level-2 without leakage.
+
+WHAT WORKED
+- geo x hour OOF encoding. This one feature alone outperformed everything else.
+- Adding LightGBM as a third Level-1 model. Two-model stacking was worse.
+- Optuna on CatBoost - default params were noticeably worse.
+- Pseudo-labeling with the strict confidence filter. Without the filter
+  (using all test rows) it actually hurt.
+
+WHAT DIDN'T WORK
+- Minute component of the timestamp: near-zero variance across rows, dropped.
+- Clustering geohashes geographically before encoding: added complexity, no
+  measurable improvement on OOF scores.
+- LSTM/GRU: explored briefly but the data doesn't have a clean time-series
+  structure per segment (many gaps per geohash), so tabular models beat it
+  without contest.
+
+ENVIRONMENT
+Platform  : Kaggle Notebooks (CPU)
+Python    : 3.12
+Key libs  : PyTorch, CatBoost, LightGBM, Optuna, scikit-learn,
+            python-geohash, pandas, numpy
+
+FILES
+submission.ipynb  - full pipeline
+approach.txt      - this file

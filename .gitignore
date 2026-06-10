@@ -1,0 +1,26 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Caches and checkpoints
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Large datasets
+data/*.csv
+*.csv
+!data/sample_submission.csv # Keep this if desired, or exclude all CSVs
+data/train.csv
+data/test.csv
+upgraded_final_submission.csv
+
+# Catboost
+catboost_info/
